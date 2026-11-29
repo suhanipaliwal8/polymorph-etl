@@ -298,3 +298,15 @@ def test_dlq_include_rows_defaults_to_off_and_can_be_enabled(tmp_path):
     content = VALID + "settings:\n  dlq_include_rows: true\n"
     enabled = load_manifest(write_manifest(tmp_path, content), env=ENV)
     assert enabled.settings.dlq_include_rows is True
+
+def test_workers_default_to_one_and_accept_a_range(tmp_path):
+    assert load_manifest(write_manifest(tmp_path), env=ENV).settings.workers == 1
+    content = VALID + "settings:\n  workers: 4\n"
+    assert load_manifest(write_manifest(tmp_path, content), env=ENV).settings.workers == 4
+
+
+@pytest.mark.parametrize("workers", [0, 17, -1])
+def test_workers_outside_the_range_are_rejected(tmp_path, workers):
+    content = VALID + f"settings:\n  workers: {workers}\n"
+    with pytest.raises(ManifestError, match="settings.workers"):
+        load_manifest(write_manifest(tmp_path, content), env=ENV)

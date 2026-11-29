@@ -27,6 +27,7 @@ _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _OVERRIDE_KEY = re.compile(r"^[^.\s]+\.[^.\s]+$")
 
 MAX_EMBED_DEPTH = 5
+MAX_WORKERS = 16
 
 
 class ManifestError(Exception):
@@ -86,6 +87,7 @@ class Settings(BaseModel):
     naive_timestamp_timezone: str = "UTC"
     on_row_error: RowErrorPolicy = RowErrorPolicy.FAIL
     dlq_include_rows: bool = False
+    workers: int = Field(default=1, ge=1, le=MAX_WORKERS)
 
     @field_validator("naive_timestamp_timezone")
     @classmethod

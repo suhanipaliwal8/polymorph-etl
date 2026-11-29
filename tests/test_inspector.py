@@ -1,7 +1,7 @@
 import pytest
 from sqlalchemy import create_engine, text
 
-from polymorph.inspector import InspectError, inspect_database, render_text
+from polymorph.inspector import InspectError, create_source_engine, inspect_database, render_text
 
 
 def run_sql(url: str, *statements: str) -> None:
@@ -126,3 +126,16 @@ def test_render_text_shows_tables_keys_and_counts(shop_url):
     assert "customers" in output
     assert "(50 rows)" in output
     assert "FK (customer_id) -> customers(id)" in output
+
+def test_the_connection_pool_grows_with_the_workers():
+    pytest.importorskip("psycopg")
+    engine = create_source_engine("postgresql+psycopg://u:p@127.0.0.1:1/db", workers=6)
+    try:
+        assert engine.pool.size() == 8  # workers + 2
+    finally:
+        engine.dispose()
+
+
+def test_sqlite_ignores_the_pool_size(shop_url):
+    engine = create_source_engine(shop_url, workers=6)
+    engine.dispose()

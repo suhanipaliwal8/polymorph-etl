@@ -58,7 +58,7 @@ class DatabaseSchema:
     warnings: tuple[str, ...]
 
 
-def create_source_engine(url: str) -> Engine:
+def create_source_engine(url: str, workers: int = 1) -> Engine:
     """Create a SQLAlchemy engine, turning common failures into InspectError."""
     scheme = url_scheme(url)
     if scheme in NOSQL_SCHEMES:
@@ -67,7 +67,11 @@ def create_source_engine(url: str) -> Engine:
         )
 
     try:
-        engine = create_engine(url)
+        pool: dict[str, int] = {}
+        if workers > 1 and scheme != "sqlite":
+            # One connection per worker, one for the reader, and a little slack.
+            pool = {"pool_size": workers + 2, "max_overflow": 2}
+        engine = create_engine(url, **pool)
     except ModuleNotFoundError as exc:
         hint = DRIVER_HINTS.get(scheme, "install the Python driver for this database")
         raise InspectError(
