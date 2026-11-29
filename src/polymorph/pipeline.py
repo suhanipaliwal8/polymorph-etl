@@ -3,6 +3,8 @@ transform, load, dead-letter rejected documents, and resume after a crash."""
 
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
 import json
 import time
@@ -29,7 +31,7 @@ from polymorph.checkpoint import (
 from polymorph.dlq import DeadLetterWriter, Rejection, format_entry
 from polymorph.extractor import ExtractError, extract_batches, fetch_related, reflect_table
 from polymorph.inspector import create_source_engine, inspect_database
-from polymorph.manifest import EmbedSpec, Manifest, Mode, Relation, RowErrorPolicy
+from polymorph.manifest import MAX_WORKERS, EmbedSpec, Manifest, Mode, Relation, RowErrorPolicy
 from polymorph.mongo_loader import LoadStats, build_document, connect, write_documents
 from polymorph.transform import (
     RowRejected,
@@ -221,8 +223,9 @@ def format_footer(summary: RunSummary) -> str:
         parts.append(f"{summary.filtered:,} filtered")
     if summary.rejected:
         parts.append(f"{summary.rejected:,} rejected")
+    rate = summary.rows_read / summary.seconds if summary.seconds > 0 else 0
     return (
-        f"{', '.join(parts)} in {summary.seconds:.2f}s "
+        f"{', '.join(parts)} in {summary.seconds:.2f}s ({rate:,.0f} rows/s) "
         f"-> MongoDB database '{summary.target_database}'"
     )
 
@@ -240,6 +243,7 @@ def run_pipeline(
     on_plan: Callable[[Sequence[str]], None] | None = None,
     on_table_done: Callable[[TableResult], None] | None = None,
     state_dir: Path | None = None,
+    workers: int | None = None,
     fresh: bool = False,
     on_notice: Callable[[str], None] | None = None,
     on_batch: Callable[[str, str, int], None] | None = None,
@@ -262,6 +266,10 @@ def run_pipeline(
             "use 'sql-to-nosql' for now."
         )
 
+    effective_workers = workers if workers is not None else manifest.settings.workers
+    if not 1 <= effective_workers <= MAX_WORKERS:
+        raise PipelineError(f"workers must be between 1 and {MAX_WORKERS}")
+
     started = time.perf_counter()
     lock = store = client = source = None
     try:
@@ -274,7 +282,7 @@ def run_pipeline(
         else:
             flat_tables = _discover_tables(manifest.source.url)
 
-        source = create_source_engine(manifest.source.url)
+        source = create_source_engine(manifest.source.url, workers=effective_workers)
         plans = _plan_collections(source, flat_tables, manifest)  # pre-flight: source side
         client, database = connect(manifest.target.url)  # pre-flight: MongoDB reachable
 
@@ -380,6 +388,7 @@ def run_pipeline(
                     on_batch=on_batch,
                     dlq=dlq,
                     pipeline=manifest.name,
+                    workers=effective_workers,
                 )
                 if dlq is not None:
                     base = dlq.size()
@@ -986,13 +995,15 @@ def _snapshot(
 
 
 def _dead_letter(
-    dlq: DeadLetterWriter,
+    dlq: DeadLetterWriter | None,
     pipeline: str,
     plan: CollectionPlan,
     row: Mapping[str, Any],
     outcome: RowOutcome,
 ) -> str | None:
-    if outcome.detail is None:
+    """The dead-letter line for a rejected row. Only reads the writer's settings: workers
+    never touch the file, the main thread is its only writer."""
+    if dlq is None or outcome.detail is None:
         return None
     return format_entry(
         pipeline,
@@ -1001,6 +1012,96 @@ def _dead_letter(
         _key_dict(plan.root, row),
         outcome.detail,
         include_row=dlq.include_rows,
+    )
+
+
+@dataclass
+class BatchResult:
+    """Everything one worker learned about one batch. Merged by the committer, in order."""
+
+    number: int
+    cursor: Cursor
+    rows: int
+    filtered: int
+    rejected: int
+    samples: tuple[str, ...]
+    dead_letters: tuple[str, ...]
+    stats: LoadStats
+    counters: dict[str, _Counter]  # embedded-table counters of THIS batch only
+    failure: str | None = None  # set under on_row_error: fail; the batch was NOT written
+    failure_entry: str | None = None
+
+
+def _process_batch(
+    source,
+    collection,
+    plan: CollectionPlan,
+    batch,
+    number: int,
+    on_row_error: RowErrorPolicy,
+    dlq: DeadLetterWriter | None,
+    pipeline: str,
+) -> BatchResult:
+    """The work of one batch: fetch children, build documents, write them to MongoDB.
+
+    Runs in a worker thread. It shares nothing mutable with other workers: counters,
+    dead letters and statistics are returned and merged by the committer.
+    """
+    groups: Groups = {}
+    prefetch_children(source, plan.embeds, batch.rows, groups)
+    counters = make_counters(plan)
+
+    documents: list[dict[str, Any]] = []
+    dead_letters: list[str] = []
+    samples: list[str] = []
+    filtered = rejected = 0
+
+    for row in batch.rows:
+        outcome = process_document(plan, row, groups, counters)
+        if outcome.rejection is not None:
+            entry = _dead_letter(dlq, pipeline, plan, row, outcome)
+            if on_row_error is RowErrorPolicy.FAIL:
+                # Do not raise here: another worker may hold an EARLIER failing batch.
+                # The committer reaches batches in order and raises for the first one.
+                return BatchResult(
+                    number=number,
+                    cursor=batch.cursor,
+                    rows=len(batch.rows),
+                    filtered=0,
+                    rejected=0,
+                    samples=(),
+                    dead_letters=(),
+                    stats=LoadStats(0, 0, 0),
+                    counters=counters,
+                    failure=(
+                        f"{outcome.rejection}. Set settings.on_row_error: skip "
+                        "to continue past rejected rows."
+                    ),
+                    failure_entry=entry,
+                )
+            rejected += 1
+            if len(samples) < MAX_REJECTION_SAMPLES:
+                samples.append(outcome.rejection)
+            if entry is not None:
+                dead_letters.append(entry)
+        elif outcome.document is None:
+            filtered += 1
+        else:
+            documents.append(outcome.document)
+
+    # A batch is written only after every row in it was processed, so a failing
+    # batch is never half-loaded.
+    stats = write_documents(collection, documents)
+    return BatchResult(
+        number=number,
+        cursor=batch.cursor,
+        rows=len(batch.rows),
+        filtered=filtered,
+        rejected=rejected,
+        samples=tuple(samples),
+        dead_letters=tuple(dead_letters),
+        stats=stats,
+        counters=counters,
     )
 
 
@@ -1019,6 +1120,7 @@ def _copy_collection(
     on_batch: Callable[[str, str, int], None] | None = None,
     dlq: DeadLetterWriter | None = None,
     pipeline: str = "",
+    workers: int = 1,
 ) -> TableResult:
     started = time.perf_counter()
     progress = progress or Progress()
@@ -1032,58 +1134,70 @@ def _copy_collection(
             counters[label].read, counters[label].filtered, counters[label].rejected = read, flt, rej
     samples: list[str] = []
 
-    batch_number = 0
-    for batch in extract_batches(source, plan.root.name, batch_size=batch_size, after=after):
-        batch_number += 1
-        groups: Groups = {}
-        prefetch_children(source, plan.embeds, batch.rows, groups)
+    # Backpressure: at most this many batches are in flight (read but not yet committed).
+    # workers=1 means window 1: read, write, checkpoint, then read the next, as before.
+    window = 1 if workers == 1 else workers * 2
+    pending: deque[Future[BatchResult]] = deque()
 
-        documents = []
-        dead_letters: list[str] = []
-        for row in batch.rows:
-            outcome = process_document(plan, row, groups, counters)
-            if outcome.rejection is not None:
-                entry = _dead_letter(dlq, pipeline, plan, row, outcome) if dlq is not None else None
-                if on_row_error is RowErrorPolicy.FAIL:
-                    if dlq is not None and entry is not None:
-                        dlq.append([entry])  # the row that stops the run is recorded too
-                    raise PipelineError(
-                        f"{outcome.rejection}. Set settings.on_row_error: skip "
-                        "to continue past rejected rows."
-                    )
-                rejected += 1
-                if len(samples) < MAX_REJECTION_SAMPLES:
-                    samples.append(outcome.rejection)
-                if entry is not None:
-                    dead_letters.append(entry)
-            elif outcome.document is None:
-                filtered += 1
-            else:
-                documents.append(outcome.document)
+    def commit(result: BatchResult) -> None:
+        """Runs in the main thread, strictly in batch order."""
+        nonlocal rows_read, filtered, rejected, stats
 
-        # A batch is written only after every row in it was processed, so a
-        # failing batch is never half-loaded.
-        stats += write_documents(collection, documents)
-        rows_read += len(batch.rows)
+        if result.failure is not None:
+            if dlq is not None and result.failure_entry is not None:
+                dlq.append([result.failure_entry])  # the row that stops the run is recorded too
+            raise PipelineError(result.failure)
 
-        # Order: documents, then dead letters (fsync), then the checkpoint. A crash at any
-        # point repeats at most this batch; resume cuts the dead-letter file back to the
-        # offset saved in the checkpoint, so its entries are written exactly once.
+        rows_read += result.rows
+        filtered += result.filtered
+        rejected += result.rejected
+        for sample in result.samples:
+            if len(samples) < MAX_REJECTION_SAMPLES:
+                samples.append(sample)
+        stats += result.stats
+        for label, batch_counter in result.counters.items():
+            total = counters[label]
+            total.read += batch_counter.read
+            total.filtered += batch_counter.filtered
+            total.rejected += batch_counter.rejected
+
+        # Order: documents (already written by the worker), dead letters with fsync,
+        # then the checkpoint. A batch is committed only after every earlier batch was,
+        # so the checkpoint never gets ahead of what is certainly in MongoDB.
         if dlq is not None:
-            dlq.append(dead_letters)
+            dlq.append(list(result.dead_letters))
 
         if on_batch is not None:
-            on_batch("written", plan.name, batch_number)
+            on_batch("written", plan.name, result.number)
 
         if store is not None:
             store.save_progress(
-                plan.name, fingerprint, batch.cursor,
+                plan.name, fingerprint, result.cursor,
                 _snapshot(rows_read, filtered, rejected, stats, counters),
                 dlq_offset=dlq.size() if dlq is not None else 0,
             )
 
         if on_batch is not None:
-            on_batch("checkpointed", plan.name, batch_number)
+            on_batch("checkpointed", plan.name, result.number)
+
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="polymorph-worker") as pool:
+        try:
+            batches = extract_batches(source, plan.root.name, batch_size=batch_size, after=after)
+            for number, batch in enumerate(batches, start=1):
+                pending.append(
+                    pool.submit(
+                        _process_batch,
+                        source, collection, plan, batch, number, on_row_error, dlq, pipeline,
+                    )
+                )
+                while len(pending) >= window:
+                    commit(pending.popleft().result())  # always the OLDEST batch first
+            while pending:
+                commit(pending.popleft().result())
+        except BaseException:
+            for future in pending:
+                future.cancel()  # queued batches never start; running ones finish
+            raise
 
     final = _snapshot(rows_read, filtered, rejected, stats, counters)
     if store is not None:
