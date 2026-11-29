@@ -19,7 +19,7 @@ from polymorph.inspector import (
     inspect_database,
     render_text,
 )
-from polymorph.manifest import ManifestError, Mode, load_manifest, url_scheme
+from polymorph.manifest import MAX_WORKERS, ManifestError, Mode, load_manifest, url_scheme
 from polymorph.mongo_loader import LoadError
 from polymorph.pipeline import (
     TABLE_HEADER,
@@ -349,6 +349,15 @@ def run(
             "(default: <state-dir>/<pipeline>.dlq_errors.jsonl).",
         ),
     ] = None,
+    workers: Annotated[
+        Optional[int],
+        typer.Option(
+            "--workers",
+            min=1,
+            max=MAX_WORKERS,
+            help="Parallel workers (default: settings.workers, which defaults to 1).",
+        ),
+    ] = None,
     crash_at: Annotated[
         Optional[str],
         typer.Option(
@@ -375,9 +384,13 @@ def run(
     except ManifestError as exc:
         raise _fail(str(exc)) from exc
 
+    effective_workers = workers if workers is not None else manifest.settings.workers
+    mode_text = manifest.mode.value + (
+        f", {effective_workers} workers" if effective_workers > 1 else ""
+    )
     typer.echo(
         f"Pipeline '{manifest.name}': {url_scheme(manifest.source.url)} -> "
-        f"{url_scheme(manifest.target.url)} ({manifest.mode.value})"
+        f"{url_scheme(manifest.target.url)} ({mode_text})"
     )
 
     checkpoint_dir = None if no_checkpoint else state_dir
@@ -429,6 +442,7 @@ def run(
             on_notice=show_notice,
             on_batch=crash_hook,
             dlq_path=dead_letters,
+            workers=workers,
         )
     except (
         PipelineError, InspectError, ExtractError, LoadError, CheckpointError, DeadLetterError

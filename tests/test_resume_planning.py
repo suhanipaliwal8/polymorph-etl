@@ -31,7 +31,9 @@ def test_the_fingerprint_is_stable(shop_url, make_manifest):
 
 def test_tuning_settings_do_not_change_the_fingerprint(shop_url, make_manifest):
     base = fingerprint(shop_url, make_manifest(shop_url))
-    tuned = make_manifest(shop_url, settings={"batch_size": 50, "on_row_error": "skip"})
+    tuned = make_manifest(
+        shop_url, settings={"batch_size": 50, "on_row_error": "skip", "workers": 4}
+    )
     assert fingerprint(shop_url, tuned) == base
 
 

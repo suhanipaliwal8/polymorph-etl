@@ -33,7 +33,7 @@ crash-safe precision.
 - [x] Phase 8: Join folding
 - [x] Phase 9: Checkpointing and crash resume
 - [x] Phase 10: Dead-letter queue
-- [ ] Phase 11: Concurrency
+- [x] Phase 11: Concurrency
 - [ ] Phase 12: Verification audit, run reports and dry run
 - [ ] Phase 13: SQL-to-SQL for any supported database
 - [ ] Phase 14: One-command demo
@@ -300,6 +300,27 @@ one `SELECT ... WHERE id = ...` away. Fix the source, re-run, and the file is
 empty again. The file is crash-safe: its size is saved with every checkpoint
 and cut back on resume, so entries are never duplicated or lost. See
 [`docs/dead-letter-queue.md`](docs/dead-letter-queue.md).
+
+### Parallel workers
+
+```bash
+polymorph run pipeline.yaml --workers 4      # or settings.workers: 4
+```
+
+Several batches are processed at once (children fetch, translation, folding,
+rules and the MongoDB write), while one thread commits them **in order**: the
+dead-letter entries and the checkpoint only ever advance over a contiguous
+prefix of fully written batches. The result is identical for any number of
+workers, and crash recovery stays exact. A bounded window of `2 x workers`
+batches in flight keeps memory in check. Because of Python's GIL, threads speed
+up waiting (remote databases), not heavy calculation:
+
+```bash
+python -m polymorph.demo.concurrency_benchmark --latency-ms 30   # distant database
+python -m polymorph.demo.concurrency_benchmark --latency-ms 0    # local: little gain
+```
+
+See [`docs/concurrency.md`](docs/concurrency.md).
 
 ## Continuous integration
 
