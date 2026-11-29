@@ -343,3 +343,44 @@ refused (`--fresh`) rather than silently producing an incomplete record.
 `dlq_offset` was added with a migration that checks whether the column exists
 before adding it, because DDL is not transactional here and a crash half-way
 must leave a file the next start can finish.
+
+
+
+## 60. A bounded window of futures with an ordered commit
+The reader submits batches to a thread pool and keeps their futures in a deque;
+the oldest future is always consumed first, and the reader waits when the window
+(`2 x workers`) is full. Order and backpressure come from the structure itself,
+which is simpler than two queues plus a reorder buffer.
+
+## 61. The checkpoint only covers a contiguous prefix
+A batch is checkpointed when it and every earlier batch are fully written, so
+the checkpoint never claims more than what is certainly in MongoDB. MongoDB may
+hold more (other workers ran ahead); re-running them is harmless because writes
+are idempotent.
+
+## 62. Workers share nothing mutable
+Each batch carries its own counters, dead letters and write statistics back to
+the committer, which merges them in order. No locks are needed and the totals
+are identical for any worker count.
+
+## 63. One writer for the checkpoint and the dead-letter file
+Only the main thread appends dead letters and saves checkpoints. The
+write-ahead offset design of Phases 9 and 10 therefore holds unchanged with any
+number of workers.
+
+## 64. `workers: 1` is the old behaviour, not a second code path
+With a window of one batch the pipeline reads, writes, checkpoints, and only
+then reads the next batch, exactly as before, so all earlier crash-recovery
+tests apply unchanged to the single code path.
+
+## 65. Failures are reported in batch order
+Under `on_row_error: fail` a worker returns the failure instead of raising; the
+committer reaches batches in order and raises for the first failing one, so the
+message and the dead-letter entry are the same on every run. Later batches may
+already have been written, which is harmless.
+
+## 66. Threads for I/O, honestly
+The workload waits on databases, so threads overlap the waiting; translation and
+rules are Python calculation and stay serialised by the GIL. A benchmark with
+simulated latency makes both facts measurable. The source connection pool is
+sized `workers + 2`. CPU-bound transforms would need processes.
