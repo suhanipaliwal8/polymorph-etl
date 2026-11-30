@@ -87,4 +87,6 @@ others are reported as unchanged.
 - With `dlq_include_rows` a row with huge binary columns makes huge entries.
 - Resuming from a checkpoint saved before this feature existed cannot recover
   that earlier run's rejections; the run says so (use `--fresh` for a complete file).
-- The file is rewritten per run. Phase 12 moves it into a per-run folder.
+- The file is rewritten per run. A copy is stored in every run folder
+  (`runs/<run_id>/dlq_errors.jsonl`); the original stays in the state folder
+  because resume depends on it.

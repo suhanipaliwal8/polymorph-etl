@@ -130,7 +130,8 @@ are queried on their own, or could approach the 16 MB limit.
 - No snapshot between the parent and child queries: assumes a quiet source.
   Live changes belong to CDC (stretch goal).
 - Child rows with a `NULL` foreign key, or pointing to a missing parent, are
-  not migrated. The reconciliation report (Phase 12) will list them.
+  not migrated. `polymorph verify` reports them per embedded table as
+  unreachable rows (`--strict` makes them fail); see `verification.md`.
 - A rejected embedded row rejects the document even if a filter would have
   dropped its parent: children are processed before the parent's rules run.
 - Many-to-many relations are folded by embedding the junction table's rows,
