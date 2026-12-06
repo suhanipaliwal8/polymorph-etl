@@ -34,7 +34,7 @@ crash-safe precision.
 - [x] Phase 9: Checkpointing and crash resume
 - [x] Phase 10: Dead-letter queue
 - [x] Phase 11: Concurrency
-- [ ] Phase 12: Verification audit, run reports and dry run
+- [x] Phase 12: Verification audit, run reports and dry run
 - [ ] Phase 13: SQL-to-SQL for any supported database
 - [ ] Phase 14: One-command demo
 - [ ] Phase 15: Integration tests against real PostgreSQL and MySQL in CI, final polish
@@ -321,6 +321,41 @@ python -m polymorph.demo.concurrency_benchmark --latency-ms 0    # local: little
 ```
 
 See [`docs/concurrency.md`](docs/concurrency.md).
+
+### Verify, dry run and reports
+
+Every run ends with an audit: the pipeline rebuilds each expected document from
+the source and compares its SHA-256 with the document in MongoDB. Differences
+are named by field, never by value.
+
+```bash
+polymorph run pipeline.yaml --dry-run     # what would happen; writes nothing at all
+polymorph run pipeline.yaml               # migrate, then verify (--no-verify to skip)
+polymorph verify pipeline.yaml            # audit any time; exit code 3 on differences
+```
+
+```
+COLLECTION                 EXPECTED  MATCHING  MISSING  MISMATCHED  EXTRA  STATUS
+customers                       199       199        0           0      0  OK
+  + orders                     410 rows in table, 410 in documents
+Verification PASSED: 199 document(s) are identical to their source (sha256); ...
+```
+
+The audit also reconciles source rows with documents: rows left out of every
+document (NULL or dangling foreign keys) are reported per embedded table, and
+`--strict` makes them a failure. Each run writes `runs/<run id>/` with
+`run_report.json`, `report.md`, `verification.json`, a copy of the dead-letter
+file and a snapshot of the pipeline with passwords and salts hidden.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | success (verified) |
+| 1 | error |
+| 2 | usage error |
+| 3 | rows were rejected, or the audit found differences |
+
+See [`docs/verification.md`](docs/verification.md) and
+[`docs/reports.md`](docs/reports.md).
 
 ## Continuous integration
 
