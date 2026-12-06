@@ -54,7 +54,8 @@ A run holds an OS file lock (`<state-dir>/<pipeline-name>.lock`). A second run o
 The exit code is 137. Batches are counted across the whole run.
 
 ## Limits
-- Documents that a changed configuration would now filter or reject are not removed from MongoDB; the reconciliation report (Phase 12) will list them.
+- Documents that a changed configuration would now filter or reject are not
+  removed from MongoDB; `polymorph verify` lists them as extra documents.
 - Resume granularity is one batch.
 - A finished collection is skipped on resume even if its source changedmeanwhile; use `--fresh` to copy it again.
 - Primary keys of unsupported types (for example JSON) cannot be saved; the collection runs without resume and a note says so.

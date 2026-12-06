@@ -358,3 +358,18 @@ def test_status_mentions_the_dead_letter_file(tmp_path):
     assert result.exit_code == 0
     assert "no saved progress" in result.output
     assert "3 entries" in result.output
+
+def test_dry_run_cannot_be_combined_with_fresh_or_crash_at():
+    for flags in (["--fresh"], ["--crash-at", "written:1"]):
+        result = runner.invoke(app, ["run", str(EXAMPLE), "--dry-run", *flags])
+        assert result.exit_code == 2
+
+
+def test_verify_requires_environment_variables(monkeypatch):
+    monkeypatch.delenv("SOURCE_URL", raising=False)
+    monkeypatch.delenv("TARGET_URL", raising=False)
+
+    result = runner.invoke(app, ["verify", str(EXAMPLE)])
+
+    assert result.exit_code == 1
+    assert "SOURCE_URL" in result.output

@@ -42,7 +42,8 @@ runs/<run_id>/
   manifest.snapshot.yaml   the exact pipeline that ran (secrets redacted)
 ```
 
-## Planned report format (illustrative, will evolve)
+## Report format
+The real format is documented in [`reports.md`](reports.md). Illustration:
 
 ```json
 {
@@ -69,7 +70,7 @@ Possible `status` values: `completed`, `completed_with_rejects`, `failed`,
 | 0 | Success |
 | 1 | Error (invalid manifest, failed run) |
 | 2 | Command-line usage error |
-| 3 | Run finished, but rows were rejected (`on_row_error: skip`); verification mismatches will use it too (Phase 12) |
+| 3 | Run finished, but rows were rejected (`on_row_error: skip`) or the verification audit found differences |
 
 ## Secrets
 Connection URLs are read from environment variables (`${SOURCE_URL}` in the

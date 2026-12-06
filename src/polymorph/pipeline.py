@@ -8,7 +8,8 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
 import json
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -137,6 +138,7 @@ class EmbedPlan:
     sa_table: Table
     table: TablePlan
     children: tuple[EmbedPlan, ...]
+    parent_table: Table | None = None
     notes: tuple[str, ...] = ()
 
 
@@ -446,6 +448,59 @@ def _plan_collections(source, flat_tables: list[str], manifest: Manifest) -> lis
     return [plan_collection(source, name, manifest) for name in names]
 
 
+@dataclass(frozen=True)
+class OpenPipeline:
+    """A connected, planned pipeline for read-only work (verify, dry run)."""
+
+    source: Any
+    plans: list[CollectionPlan]
+    database: Any
+    collections: dict[str, Any]
+
+    @property
+    def notes(self) -> list[str]:
+        return [note for plan in self.plans for note in plan.notes]
+
+
+@contextmanager
+def open_pipeline(manifest: Manifest) -> Iterator[OpenPipeline]:
+    """Connect to the source and the target and plan every collection.
+
+    Everything is closed again when the block ends. Nothing is written anywhere.
+    """
+    if manifest.mode is not Mode.SQL_TO_NOSQL:
+        raise PipelineError(
+            "Mode 'sql-to-sql' is not available yet (planned for Phase 13); "
+            "use 'sql-to-nosql' for now."
+        )
+
+    if manifest.collections or manifest.tables is not None:
+        flat_tables = list(manifest.tables or [])
+    else:
+        flat_tables = _discover_tables(manifest.source.url)
+
+    source = create_source_engine(manifest.source.url)
+    client = None
+    try:
+        plans = _plan_collections(source, flat_tables, manifest)  # pre-flight: source side
+        client, database = connect(manifest.target.url)  # pre-flight: MongoDB reachable
+
+        collections = {}
+        for plan in plans:
+            try:
+                collections[plan.name] = database[plan.name]
+            except InvalidName as exc:
+                raise PipelineError(
+                    f"'{plan.name}' is not a valid MongoDB collection name"
+                ) from exc
+
+        yield OpenPipeline(source=source, plans=plans, database=database, collections=collections)
+    finally:
+        source.dispose()
+        if client is not None:
+            client.close()
+
+
 def plan_table(
     source,
     name: str,
@@ -579,6 +634,7 @@ def _plan_embed(
         parent_columns=parent_columns,
         removed_columns=tuple(removed),
         sa_table=child,
+        parent_table=parent,
         table=table_plan,
         children=children,
         notes=tuple(notes),

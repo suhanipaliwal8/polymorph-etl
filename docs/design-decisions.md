@@ -384,3 +384,55 @@ The workload waits on databases, so threads overlap the waiting; translation and
 rules are Python calculation and stay serialised by the GIL. A benchmark with
 simulated latency makes both facts measurable. The source connection pool is
 sized `workers + 2`. CPU-bound transforms would need processes.
+
+
+## 67. Verification re-derives the expected document with the run's own code
+The verifier runs the same translation, folding and rules as a run and compares
+the result with MongoDB, so what is verified is exactly what a run would write.
+A separate implementation could drift from the real one.
+
+## 68. A canonical form and per-document SHA-256 digests
+Both sides are reduced to a canonical form that ignores representation (field
+order, Decimal versus Decimal128, aware versus naive UTC datetimes, integer
+width) but not content. Per-field digests let a mismatch name the differing
+fields without exposing values, so reports are safe to share.
+
+## 69. An order-independent aggregate checksum per collection
+The sum of the document digests (mod 2^256) is the same for any order and any
+number of workers, and the same data migrated from different source databases
+gives the same checksum.
+
+## 70. Extras are counted cheaply and listed only when they exist
+`target documents - present documents` gives the count; a second pass keeps the
+expected ids in a temporary SQLite file (bounded memory, any key type) only when
+there are extras to name. The run never deletes: removing documents stays a
+deliberate human decision.
+
+## 71. Rows are reconciled per embedded table
+Rows in the table versus rows consumed by documents, split into NULL join
+columns, missing parents and unreachable parents. Unreachable rows are a warning
+by default (optional relations are common) and a failure with `--strict`.
+
+## 72. Rejected rows are expected to be absent
+Verification fails only when the target disagrees with what the pipeline
+produces; rejected documents are in the dead-letter file. `run` still exits with
+3 for them, so the two signals stay separate.
+
+## 73. Dry run is the audit engine, read-only
+`--dry-run` reads both databases and reports what a run would create, update and
+leave unchanged. It writes no MongoDB document, checkpoint, dead letter or run
+folder, so it is safe to run anywhere, any time.
+
+## 74. A run folder per launch, with the dead-letter file copied, not moved
+Resume depends on the dead-letter file staying at its stable path with its
+checkpointed offset, so each run folder gets a copy. The report is written first
+as `running` and replaced atomically at the end, so a killed run leaves an
+honest trace and readers never see half a file.
+
+## 75. The snapshot is built from the resolved manifest and redacted
+Passwords in URLs and hash salts become `***`, so the snapshot is safe to keep
+and share, even if someone wrote a literal secret in the YAML.
+
+## 76. Every run verifies by default
+A migration that cannot prove its result is only half done, so the audit is on
+by default and `--no-verify` is an explicit opt-out for very large runs.

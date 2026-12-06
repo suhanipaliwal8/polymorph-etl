@@ -9,9 +9,19 @@ import typer
 from bson import json_util
 
 from polymorph import __version__
+from polymorph.audit import (
+    AUDIT_HEADER,
+    PLAN_HEADER,
+    AuditReport,
+    audit_pipeline,
+    format_audit_row,
+    format_embed_audit,
+    format_plan_embed,
+    format_plan_row,
+)
 from polymorph.checkpoint import CheckpointError, CheckpointStore, checkpoint_path
-from polymorph.draft import render_manifest_draft
 from polymorph.dlq import DeadLetterError, dead_letter_path, describe_entry, summarize
+from polymorph.draft import render_manifest_draft
 from polymorph.extractor import ExtractError, extract_batches
 from polymorph.inspector import (
     InspectError,
@@ -33,11 +43,25 @@ from polymorph.pipeline import (
     process_document,
     run_pipeline,
 )
+from polymorph.report import (
+    RunFolder,
+    build_run_report,
+    build_verification,
+    render_markdown,
+    run_status,
+    snapshot_manifest,
+    utc_now,
+    write_run_artifacts,
+)
 
 PREVIEW_SCAN_LIMIT = 10_000
 EXIT_ROWS_REJECTED = 3
 EXIT_CRASH_INJECTED = 137
 DEFAULT_STATE_DIR = Path(".polymorph")
+DEFAULT_RUNS_DIR = Path("runs")
+DEFAULT_MAX_DIFFERENCES = 20
+
+READ_ERRORS = (PipelineError, InspectError, ExtractError, LoadError)
 
 app = typer.Typer(
     name="polymorph",
@@ -86,6 +110,87 @@ def _crash_hook(spec: str):
             os._exit(EXIT_CRASH_INJECTED)
 
     return hook
+
+
+def _dlq_entries(path: Path) -> int | None:
+    if not path.exists():
+        return None
+    try:
+        return summarize(path, 0).entries
+    except DeadLetterError:
+        return None
+
+
+def show_notes(notes) -> None:
+    if notes:
+        typer.echo("")
+        typer.echo("Notes:")
+        for note in notes:
+            typer.echo(f"  - {note}")
+
+
+def show_audit(report: AuditReport, strict: bool = False) -> None:
+    """Print the verification result: per collection, the reconciliation, then the verdict."""
+    typer.echo(AUDIT_HEADER)
+    for audit in report.collections:
+        typer.echo(format_audit_row(audit))
+        if audit.expected:
+            if audit.source_checksum == audit.target_checksum:
+                typer.echo(f"  sha256 {audit.source_checksum[:16]}... (source and target agree)")
+            else:
+                typer.echo(
+                    f"  sha256 source {audit.source_checksum[:16]}... "
+                    f"target {audit.target_checksum[:16]}..."
+                )
+        if audit.rejected or audit.filtered:
+            typer.echo(
+                f"  {audit.rejected:,} rejected and {audit.filtered:,} filtered root row(s) "
+                "are not expected in the target"
+            )
+        for embed in audit.embeds:
+            typer.echo(format_embed_audit(embed))
+
+    warned = [(a, e) for a in report.collections for e in a.embeds if e.unreachable]
+    if warned:
+        typer.echo("")
+        for audit, embed in warned:
+            typer.secho(
+                f"  ! {audit.name}/{embed.table}: {embed.unreachable:,} of {embed.table_rows:,} "
+                f"rows are in no document ({embed.null_fk:,} NULL join column, "
+                f"{embed.dangling:,} missing parent, {embed.via_unreachable_parent:,} "
+                "unreachable parent)",
+                fg=typer.colors.YELLOW,
+            )
+
+    shown = [(a.name, d) for a in report.collections for d in a.differences]
+    if shown:
+        typer.echo("")
+        typer.echo("Differences (a sample per collection):")
+        for name, difference in shown:
+            detail = f" fields: {', '.join(difference.fields)}" if difference.fields else ""
+            typer.echo(f"  {name}: {difference.kind} id={difference.id}{detail}")
+
+    typer.echo("")
+    if report.is_clean(strict):
+        suffix = ""
+        rejected = report.total("rejected")
+        if rejected:
+            suffix = f"; {rejected:,} rejected document(s) are correctly absent"
+        typer.secho(
+            f"Verification PASSED: {report.total('matching'):,} document(s) are identical to "
+            f"their source (sha256){suffix}.",
+            fg=typer.colors.GREEN,
+        )
+        return
+
+    parts = []
+    for label, name in (("missing", "missing"), ("mismatched", "mismatched"), ("extra", "extra")):
+        count = report.total(name)
+        if count:
+            parts.append(f"{count:,} {label}")
+    if strict and report.unreachable_rows:
+        parts.append(f"{report.unreachable_rows:,} source row(s) in no document (--strict)")
+    typer.secho(f"Verification FAILED: {', '.join(parts)}.", fg=typer.colors.RED)
 
 
 @app.callback()
@@ -324,6 +429,47 @@ def preview(
         engine.dispose()
 
 
+def _dry_run(manifest) -> None:
+    """Show what a run would do. Nothing is written anywhere."""
+    typer.echo(
+        f"Dry run of pipeline '{manifest.name}': {url_scheme(manifest.source.url)} -> "
+        f"{url_scheme(manifest.target.url)}. Nothing is written."
+    )
+    try:
+        report = audit_pipeline(manifest)
+    except READ_ERRORS as exc:
+        raise _fail(str(exc)) from exc
+
+    show_notes(report.notes)
+    typer.echo("")
+    typer.echo(PLAN_HEADER)
+    for audit in report.collections:
+        typer.echo(format_plan_row(audit))
+        for embed in audit.embeds:
+            typer.echo(format_plan_embed(embed))
+        if audit.rejected:
+            typer.echo(f"  ! {audit.rejected:,} row(s) would be rejected; first reasons:")
+            for sample in audit.reject_samples[:5]:
+                typer.echo(f"      - {sample}")
+        if audit.extra:
+            typer.echo(
+                f"  note: {audit.extra:,} document(s) already in '{audit.name}' are not produced "
+                "by this pipeline; a run keeps them (use `polymorph verify` to list them)"
+            )
+
+    rejected = report.total("rejected")
+    typer.echo("")
+    typer.secho(
+        f"Would create {report.total('missing'):,}, update {report.total('mismatched'):,} "
+        f"and leave {report.total('matching'):,} document(s) unchanged; "
+        f"{rejected:,} rejected, {report.total('filtered'):,} filtered.",
+        fg=typer.colors.YELLOW if rejected else typer.colors.GREEN,
+    )
+    typer.echo("Nothing was written. Run without --dry-run to migrate.")
+    if rejected:
+        raise typer.Exit(code=EXIT_ROWS_REJECTED)
+
+
 @app.command()
 def run(
     manifest_path: Annotated[
@@ -358,6 +504,26 @@ def run(
             help="Parallel workers (default: settings.workers, which defaults to 1).",
         ),
     ] = None,
+    runs_dir: Annotated[
+        Path,
+        typer.Option("--runs-dir", help="Folder for run folders (reports, snapshot, verification)."),
+    ] = DEFAULT_RUNS_DIR,
+    no_report: Annotated[
+        bool,
+        typer.Option("--no-report", help="Do not write a run folder."),
+    ] = False,
+    no_verify: Annotated[
+        bool,
+        typer.Option("--no-verify", help="Skip the verification audit at the end of the run."),
+    ] = False,
+    strict: Annotated[
+        bool,
+        typer.Option("--strict", help="Verification also fails when source rows are in no document."),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Show what would happen and write nothing."),
+    ] = False,
     crash_at: Annotated[
         Optional[str],
         typer.Option(
@@ -371,11 +537,16 @@ def run(
 
     Progress is checkpointed after every batch. If the run is interrupted,
     running the same command again resumes from the last checkpoint. Rejected
-    documents are recorded in a dead-letter file.
+    documents are recorded in a dead-letter file, and the run ends with a
+    verification audit and a report in runs/<run id>/.
     """
     if fresh and no_checkpoint:
         raise typer.BadParameter(
             "--fresh and --no-checkpoint cannot be combined", param_hint="--fresh"
+        )
+    if dry_run and (fresh or crash_at is not None):
+        raise typer.BadParameter(
+            "--dry-run cannot be combined with --fresh or --crash-at", param_hint="--dry-run"
         )
     crash_hook = _crash_hook(crash_at) if crash_at is not None else None
 
@@ -383,6 +554,10 @@ def run(
         manifest = load_manifest(manifest_path)
     except ManifestError as exc:
         raise _fail(str(exc)) from exc
+
+    if dry_run:
+        _dry_run(manifest)
+        return
 
     effective_workers = workers if workers is not None else manifest.settings.workers
     mode_text = manifest.mode.value + (
@@ -395,15 +570,38 @@ def run(
 
     checkpoint_dir = None if no_checkpoint else state_dir
     dead_letters = dlq_file or dead_letter_path(state_dir, manifest.name)
+    started = utc_now()
+
+    folder = None
+    if not no_report:
+        folder = RunFolder.create(runs_dir, manifest.name, now=started)
+        folder.write_text("manifest.snapshot.yaml", snapshot_manifest(manifest))
+        folder.write_json(
+            "run_report.json",
+            build_run_report(
+                run_id=folder.run_id, manifest=manifest, status="running",
+                started_at=started, workers=effective_workers,
+            ),
+        )
+        typer.echo(f"Run folder: {folder.path}")
+
+    def record_failure(message: str) -> None:
+        """Replace the 'running' report with a 'failed' one."""
+        if folder is None:
+            return
+        write_run_artifacts(
+            folder,
+            build_run_report(
+                run_id=folder.run_id, manifest=manifest, status="failed", started_at=started,
+                finished_at=utc_now(), workers=effective_workers,
+                dlq_entries=_dlq_entries(dead_letters), error=message,
+            ),
+            None,
+            dead_letters,
+        )
+
     header_printed = False
     notices_printed = False
-
-    def show_plan(notes) -> None:
-        if notes:
-            typer.echo("")
-            typer.echo("Notes:")
-            for note in notes:
-                typer.echo(f"  - {note}")
 
     def show_notice(message: str) -> None:
         nonlocal notices_printed
@@ -435,18 +633,15 @@ def run(
     try:
         summary = run_pipeline(
             manifest,
-            on_plan=show_plan,
+            on_plan=show_notes,
             on_table_done=show_table,
             state_dir=checkpoint_dir,
             fresh=fresh,
             on_notice=show_notice,
             on_batch=crash_hook,
             dlq_path=dead_letters,
-            workers=workers,
         )
-    except (
-        PipelineError, InspectError, ExtractError, LoadError, CheckpointError, DeadLetterError
-    ) as exc:
+    except (*READ_ERRORS, CheckpointError, DeadLetterError) as exc:
         if not isinstance(exc, (CheckpointError, DeadLetterError)):
             if checkpoint_dir is not None:
                 typer.echo(
@@ -462,6 +657,7 @@ def run(
                 )
             if dead_letters.exists() and dead_letters.stat().st_size > 0:
                 typer.echo(f"The rejected row is recorded in {dead_letters}", err=True)
+        record_failure(str(exc))
         raise _fail(str(exc)) from exc
 
     typer.echo("")
@@ -478,6 +674,107 @@ def run(
             fg=typer.colors.YELLOW,
             err=True,
         )
+
+    audit = None
+    verification_state = "skipped"
+    if not no_verify:
+        typer.echo("")
+        typer.echo("Verifying the target against the source (sha256)...")
+        try:
+            audit = audit_pipeline(manifest)
+        except READ_ERRORS as exc:
+            record_failure(f"verification could not run: {exc}")
+            raise _fail(f"Verification could not run: {exc}") from exc
+        typer.echo("")
+        show_audit(audit, strict)
+        verification_state = "passed" if audit.is_clean(strict) else "failed"
+
+    clean = audit is None or audit.is_clean(strict)
+    if folder is not None:
+        finished = utc_now()
+        verification = (
+            build_verification(audit, run_id=folder.run_id, manifest=manifest,
+                               checked_at=finished, strict=strict)
+            if audit is not None else None
+        )
+        status = run_status(
+            rejected=summary.rejected,
+            verification_passed=None if audit is None else clean,
+            error=None,
+        )
+        write_run_artifacts(
+            folder,
+            build_run_report(
+                run_id=folder.run_id, manifest=manifest, status=status, started_at=started,
+                finished_at=finished, summary=summary, workers=effective_workers,
+                dlq_entries=_dlq_entries(dead_letters), verification=verification,
+                verification_state=verification_state,
+            ),
+            verification,
+            dead_letters,
+        )
+        typer.echo(f"Report: {folder.path / 'report.md'}")
+
+    if summary.rejected or not clean:
+        raise typer.Exit(code=EXIT_ROWS_REJECTED)
+
+
+@app.command()
+def verify(
+    manifest_path: Annotated[
+        Path, typer.Argument(help="Path to the pipeline YAML manifest.")
+    ],
+    runs_dir: Annotated[
+        Path,
+        typer.Option("--runs-dir", help="Folder for run folders (reports, snapshot, verification)."),
+    ] = DEFAULT_RUNS_DIR,
+    no_report: Annotated[
+        bool,
+        typer.Option("--no-report", help="Do not write a run folder."),
+    ] = False,
+    strict: Annotated[
+        bool,
+        typer.Option("--strict", help="Also fail when source rows are in no document."),
+    ] = False,
+    max_differences: Annotated[
+        int,
+        typer.Option("--max-differences", min=0, help="How many differences to list per kind and collection."),
+    ] = DEFAULT_MAX_DIFFERENCES,
+) -> None:
+    """Check that the target holds exactly what the pipeline would write (SHA-256 per document).
+
+    Reads the source and the target, writes to neither. Exit code 3 on differences.
+    """
+    try:
+        manifest = load_manifest(manifest_path)
+    except ManifestError as exc:
+        raise _fail(str(exc)) from exc
+
+    typer.echo(
+        f"Verifying pipeline '{manifest.name}': {url_scheme(manifest.source.url)} -> "
+        f"{url_scheme(manifest.target.url)}"
+    )
+    started = utc_now()
+    try:
+        report = audit_pipeline(manifest, sample_limit=max_differences)
+    except READ_ERRORS as exc:
+        raise _fail(str(exc)) from exc
+
+    show_notes(report.notes)
+    typer.echo("")
+    show_audit(report, strict)
+
+    if not no_report:
+        folder = RunFolder.create(runs_dir, manifest.name, suffix="-verify", now=started)
+        folder.write_text("manifest.snapshot.yaml", snapshot_manifest(manifest))
+        verification = build_verification(
+            report, run_id=folder.run_id, manifest=manifest, checked_at=utc_now(), strict=strict
+        )
+        folder.write_json("verification.json", verification)
+        folder.write_text("report.md", render_markdown(None, verification))
+        typer.echo(f"Report: {folder.path / 'verification.json'}")
+
+    if not report.is_clean(strict):
         raise typer.Exit(code=EXIT_ROWS_REJECTED)
 
 
